@@ -28,7 +28,7 @@ The SDK code behind this (sentry-sdk 3.1.0):
 
 ## The recommended module
 
-[`recommended/sentry_logging.py`](recommended/sentry_logging.py) is about 110 lines including comments. Call `setup()` once at startup, after your OpenTelemetry TracerProvider is set up.
+[`recommended/sentry_logging.py`](recommended/sentry_logging.py) is about 125 lines including comments. Call `setup()` once at startup, after your OpenTelemetry TracerProvider is set up.
 
 What it does:
 
@@ -42,8 +42,14 @@ What it does:
 4. **Reserved field names are renamed** (`name` becomes `name_`, and so on), so a log call with a field like `name=` doesn't crash.
 5. **Noisy library loggers are quieted:**
    - `httpx` and `httpcore` log every request URL, query string included, at INFO. They are raised to WARNING.
-   - `uvicorn.access` (client IP plus path and query) is excluded from Sentry Logs.
-6. **`data_collection`** turns off what SDK 3.x collects by default: request bodies, stack frame variables, user IP and identity, cookies, URL query strings, AI prompts and responses, MCP inputs and outputs, GraphQL documents, DB query data and queue payloads.
+   - `uvicorn.access` (client IP plus path and query) is excluded from Sentry Logs and from breadcrumbs. These need two separate calls in SDK 3.x: `ignore_logger` only covers Sentry Logs.
+6. **Library log messages keep their template, not their values.** When another library logs with `%`-style arguments (`log.info("fetched caller %s", name)`), Sentry gets `fetched caller %s` in the error message, breadcrumb and log body.
+7. **URL query strings inside exception messages are filtered.** For example, `httpx.HTTPStatusError` puts the full URL in its message.
+8. **`data_collection`** turns off what SDK 3.x collects by default:
+   - request bodies, stack frame variables, user IP and identity, cookies, URL query strings
+   - AI prompts and responses, MCP inputs and outputs, GraphQL documents, DB query data, queue payloads
+
+   Request headers use an allowlist (`content-type`, `content-length`, `accept`, `host`). Every other header, including `Referer` (which holds the calling URL and its query) and custom headers, is stored as `[Filtered]`.
 
 Change the allowlist and `data_collection` to fit your data. Everything else should not need changes.
 
@@ -84,6 +90,31 @@ Other checks:
 
 We also sent both variants to a real Sentry project, with default server settings. The stored data matched the table above.
 
+**Edge cases** ([`edge_cases/`](edge_cases/)). An independent review tried to break the recommended module: run `python -m edge_cases.web`, `python -m edge_cases.worker` and `python -m edge_cases.probes <case>`, where the cases are `structlog_fields positional foreign_logger exc_variants async_and_threads warnings reserved capture_api exception_values`. These covered:
+
+- `bind()` and contextvars
+- nested dicts
+- async loggers, asyncio tasks and threads
+- `exc_info` variants and `stack_info`
+- library loggers with `%`-args
+- uvicorn's access log on failing requests
+- request headers
+- background tasks
+- batch-style top-level errors
+
+No structlog field outside the allowlist reached Sentry, and there was one event per failure. The remaining leaks all come from code that a logging setup cannot see. They are listed in the next section.
+
+## What a logging setup cannot catch
+
+These need a coding rule or a setting in the app, not more filtering code:
+
+- **Exception messages built from data:** `raise ValueError(f"no caller {name}")` and `KeyError(name)`. Sentry stores the exception message. Keep personal data out of exception messages.
+- **pydantic validation errors** include the bad input value. Set `model_config = ConfigDict(hide_input_in_errors=True)` on models that hold call data.
+- **Log messages that are already formatted:** f-strings, `logging.captureWarnings` output, asyncio's "Task exception was never retrieved". Log a fixed event name and put values in fields: `log.info("call_started", caller_name=...)`, not `log.info(f"call started for {name}")`.
+- **Personal data in URL paths** (for example `/callers/<name>`). Query strings are removed, paths are not. If your routes do this, replace `event["request"]["url"]` with `event["transaction"]` (the route template) in `before_send`.
+- **Explicit `sentry_sdk.set_tag()` / `set_context()` / `set_user()` calls** are sent as written.
+- **Log-then-re-raise:** the issue is marked "handled" (the logging capture wins dedupe), even though the request returned 500. Keep this in mind if you alert on unhandled errors.
+
 ## Traps to avoid
 
 Run `python -m harness.pitfalls <name>` to see each one.
@@ -96,6 +127,30 @@ Two more things to know in SDK 3.x:
 
 - `LoggingIntegration` has to be added explicitly, and `event_level` defaults to `None`. Without `event_level=logging.ERROR`, `log.exception` creates a Sentry log but no issue.
 - `capture_exception` is not needed for logged errors. With `exc_info` reaching stdlib, the logging integration creates the error with a full stack trace. Sentry's built-in dedupe drops the second copy when the same exception is also raised.
+
+## OpenTelemetry spans: a separate path that needs its own fix
+
+If tracing comes from OpenTelemetry and reaches Sentry through `OTLPIntegration`, the spans do **not** go through any of the settings above. `sentry_sdk/integrations/otlp.py` (lines 76 to 99) attaches a plain OTLP exporter to your TracerProvider. `data_collection` and `before_send_span` are never applied to those spans.
+
+We tested this with FastAPI and httpx OTel instrumentation ([`otel/`](otel/)), capturing exactly what would be sent to Sentry:
+
+| | default | restrictive `data_collection` + `before_send_span` | with `otel/otel_redaction.py` |
+|---|---|---|---|
+| token / name in inbound URL query | in `http.url` / `url.query` | **still there** (`before_send_span` called 0 times) | `[Filtered]` |
+| token / name in outbound httpx URL | in `http.url` / `url.full` | **still there** | `[Filtered]` |
+| client IP | in `net.peer.ip` / `client.address` | **still there** | `[Filtered]` |
+| request body, headers | not captured | not captured | not captured |
+
+The fix is [`otel/otel_redaction.py`](otel/otel_redaction.py): about 50 lines that hook the FastAPI and httpx instrumentation and remove query values and the client IP before export. Call `instrument(app)` where you instrument today. It also protects any other OTLP backend you export to.
+
+Two notes:
+
+- If you instrument httpx `AsyncClient`, the async hook must be `async def`. A plain function is silently ignored.
+- Don't set the `OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_*` environment variables unless you also sanitize them. Custom headers would then be exported.
+
+Code that calls `span.set_attribute(...)` with a transcript or name bypasses all of this. Keep personal data out of custom span attributes.
+
+To run: `cd otel && python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt && ./run_all.sh`
 
 ## Next.js dashboard: console breadcrumbs
 
@@ -120,6 +175,7 @@ Keep your Advanced Data Scrubbing rules as a second layer:
 
 - **Errors:** your regex rules on `$message`, `$error.value` and `$breadcrumb.message`. Add `$breadcrumb.data.url` for `token=` and JWTs. The SDK already filters `token` query keys and drops query strings with the settings above, so this is a backup.
 - **Logs:** rules target individual log attributes. A rule on `message` does not scrub other attributes, so add rules for any attribute that can carry free text.
+- **Spans:** worth adding rules on `url.full`, `url.query` and `http.url` as a backup to the OTel fix. Confirm in your project that they apply to OTLP spans.
 - **Organization setting:** "Prevent Storing of IP Addresses", if you don't want any IP-derived data stored.
 
 ## How to run

@@ -8,11 +8,12 @@ console. One allowlist keeps PII fields out of Sentry.
 
 import logging
 import os
+import re
 import sys
 
 import sentry_sdk
 import structlog
-from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger
+from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger, ignore_logger_for_events
 from structlog.tracebacks import ExceptionDictTransformer
 
 SAFE_FIELDS = {"organization_id", "conversation_id", "integration", "operation", "error_type"}
@@ -20,6 +21,8 @@ SDK_PREFIXES = ("sentry.", "code.", "logger.", "thread.", "process.", "server.",
 # LogRecord attribute names: a structlog field with one of these names makes
 # stdlib raise KeyError("Attempt to overwrite ...") once fields become `extra`.
 _RESERVED = set(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
+# A URL's query string inside free text, e.g. an httpx error message.
+_URL_QUERY = re.compile(r"(https?://[^\s'\"?#]+)[?#][^\s'\"]*")
 
 
 def _rename_reserved(_, __, event_dict):
@@ -38,17 +41,28 @@ def _allow(fields):
 def _before_send(event, hint):
     if "extra" in event:
         event["extra"] = _allow(event["extra"])
+    record = hint.get("log_record")
+    if record is not None and record.args:  # library log with %-args: keep the template, drop the values
+        event["logentry"] = {"message": str(record.msg), "formatted": str(record.msg), "params": []}
+    for exc in (event.get("exception") or {}).get("values", []):
+        if exc.get("value"):  # e.g. httpx.HTTPStatusError puts the full URL in its message
+            exc["value"] = _URL_QUERY.sub(r"\1?[Filtered]", exc["value"])
     return event
 
 
 def _before_send_log(log, hint):
     log["attributes"] = _allow(log.get("attributes"))
+    if "sentry.message.template" in log["attributes"]:  # library log with %-args: template only
+        log["body"] = log["attributes"]["sentry.message.template"]
     return log
 
 
 def _before_breadcrumb(crumb, hint):
     if crumb.get("type") == "log":
         crumb["data"] = _allow(crumb.get("data"))
+        record = hint.get("log_record")
+        if record is not None and record.args:
+            crumb["message"] = str(record.msg)
     return crumb
 
 
@@ -71,6 +85,7 @@ def setup(transport=None, dsn=None, variant="recommended"):
     logging.getLogger("httpx").setLevel(logging.WARNING)  # logs full URLs at INFO
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     ignore_logger("uvicorn.access")  # client IP + path?query; spans already cover requests
+    ignore_logger_for_events("uvicorn.access")  # ignore_logger only covers Sentry Logs, not breadcrumbs
 
     structlog.configure(
         processors=[  # no format_exc_info / dict_tracebacks here: exc_info must reach stdlib
@@ -103,7 +118,8 @@ def setup(transport=None, dsn=None, variant="recommended"):
             "queues": False,
             "cookies": {"mode": "off"},
             "url_query_params": {"mode": "off"},
-            "http_headers": {"request": {"mode": "denylist", "terms": ["forwarded", "-ip", "remote-", "via", "-user"]}},
+            # allowlist: every other header (Referer, User-Agent, custom ones) becomes [Filtered]
+            "http_headers": {"request": {"mode": "allowlist", "terms": ["content-type", "content-length", "accept", "host"]}},
         },
         _experiments={"agent_setup_complete": True},
     )
