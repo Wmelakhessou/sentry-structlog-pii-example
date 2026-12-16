@@ -38,7 +38,7 @@ What it does:
    - the business fields `organization_id`, `conversation_id`, `integration`, `operation`, `error_type`
    - the SDK's own attributes (`sentry.*`, `code.*`, `logger.*`, `thread.*`, `process.*`, `server.*`, `os.*`)
 
-   Everything else is dropped. Edit `SAFE_FIELDS` to change what is kept. `before_send` also copies the business fields to tags, because error "Additional Data" is not searchable in Issues and tags are.
+   Everything else is dropped. Edit `SAFE_FIELDS` to change what is kept. `before_send` also copies the business fields to tags, because error "Additional Data" is not searchable in Issues and tags are. It takes them from the log call, or from structlog contextvars for errors that were not logged (unhandled exceptions). Fields bound only with `log.bind()` are not visible to unhandled errors: use `structlog.contextvars.bind_contextvars()` for those.
 4. **Reserved field names are renamed** (`name` becomes `name_`, and so on), so a log call with a field like `name=` doesn't crash.
 5. **Noisy library loggers are quieted:**
    - `httpx` and `httpcore` log every request URL, query string included, at INFO. They are raised to WARNING. This also hides those lines on your console.
@@ -52,6 +52,8 @@ What it does:
    Request headers use an allowlist (`content-type`, `content-length`, `accept`, `host`). The SDK matches these terms as substrings of the header name, so `accept` also keeps `accept-language` and `accept-encoding`, and `host` also keeps `x-forwarded-host`. Headers whose names contain none of the terms, including `Referer` (which holds the calling URL and its query), are stored as `[Filtered]`. Unknown `data_collection` keys are ignored without a warning, so a typo fails open: check the spelling.
 
 Change the allowlist and `data_collection` to fit your data. Everything else should not need changes.
+
+**Other log backends:** the allowlist only filters what goes to Sentry. If an OpenTelemetry `LoggingHandler` is attached to stdlib logging (for another backend), it turns every `extra` field into a log attribute (opentelemetry-instrumentation-logging 0.67b1, `handler.py:156`), including fields like `caller_name` and `transcript`. Before this change those values were inside the JSON string instead. Filter them in that pipeline too, for example with a `logging.Filter` on the OTel handler or a processor in your Collector.
 
 ## Test results
 
@@ -177,7 +179,7 @@ Test: `cd nextjs && npm install && npm test`.
 
 ## Server-side scrubbing: still worth having
 
-Server-side scrubbing is a good second layer, but by default it skips the places where the current JSON line ends up: the error message (`$logentry.formatted`) and the exception value (`$error.value`). Those only get the pattern replacements (emails, card numbers, JWTs and so on). That is why server-side scrubbing alone could not catch the JSON. The SDK allowlist is still needed.
+Server-side scrubbing is a good second layer, but by default it barely touches the places where the current JSON line ends up. The exception value (`$error.value`) gets no default scrubbing at all, and the error message (`$logentry.formatted`) only gets pattern replacements (emails, card numbers, JWTs and so on). That is why server-side scrubbing alone could not catch the JSON. The SDK allowlist is still needed.
 
 Settings are in Organization Settings > Security & Privacy (or per project):
 
@@ -187,7 +189,7 @@ Settings are in Organization Settings > Security & Privacy (or per project):
 - **Advanced Data Scrubbing, Errors:** keep your regex rules. Consider widening the source to `$string`, which covers messages, exception values, breadcrumbs and extra, but not the request URL. Add `$breadcrumb.data.url` and `$http.headers.referer` for `token=` and JWTs. Preview rules on a real event with the event ID box first: a broad phone regex can match numeric IDs.
 - **Built-in data types:** add Credit card numbers, US social security numbers and Auth in URLs on `$string` to extend them to exception values, which the defaults skip.
 - **Logs:** rules target one attribute at a time. To scrub the log message itself, choose "message" in the Logs dataset (`$log.body`). `$string` and `**` cover attributes but not the log message.
-- **Spans:** there is no Spans dataset in the UI. Under "Errors, Transactions, Attachments", add the `token=` and JWT rules with sources `attributes.'url.full'.value`, `attributes.'url.query'.value` and `attributes.'http.url'.value`. Plain `url.full` does not match. Preview on a real span. This is a backup to the OTel fix.
+- **Spans:** there is no Spans dataset in the UI. Under "Errors, Transactions, Attachments", add the `token=` and JWT rules with sources `attributes.'url.full'.value`, `attributes.'url.query'.value` and `attributes.'http.url'.value`. Plain `url.full` does not match. The event ID preview only takes error events, so send a test request and check the span's attributes in Explore > Traces. This is a backup to the OTel fix.
 
 Rules only apply to data received after you save them.
 

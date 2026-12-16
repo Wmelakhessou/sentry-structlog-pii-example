@@ -41,10 +41,12 @@ def _allow(fields):
 def _before_send(event, hint):
     if "extra" in event:
         event["extra"] = _allow(event["extra"])
-        # Additional Data isn't searchable in Issues; tags are. Copy the safe fields over.
-        tags = event.setdefault("tags", {})
-        for key in SAFE_FIELDS & event["extra"].keys():
-            tags.setdefault(key, str(event["extra"][key])[:200])
+    # Additional Data isn't searchable in Issues; tags are. Copy the safe fields from the
+    # log call (extra) or, for errors not logged (unhandled), from structlog contextvars.
+    fields = {**structlog.contextvars.get_contextvars(), **event.get("extra", {})}
+    tags = event.setdefault("tags", {})
+    for key in SAFE_FIELDS & fields.keys():
+        tags.setdefault(key, str(fields[key])[:200])
     record = hint.get("log_record")
     if record is not None and record.args:  # library log with %-args: keep the template, drop the values
         event["logentry"] = {"message": str(record.msg), "formatted": str(record.msg), "params": []}
