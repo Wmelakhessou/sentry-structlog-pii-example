@@ -42,6 +42,5 @@ def setup(transport, dsn):
         integrations=[
             LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)
         ],
-        _experiments={"agent_setup_complete": True},
     )
     sentry_sdk.set_tag("variant", "current")

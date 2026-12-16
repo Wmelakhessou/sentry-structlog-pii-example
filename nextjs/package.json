@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Shows what Sentry console breadcrumbs carry, with and without the Console integration.",
   "scripts": {
-    "test": "node console_test.cjs default && node console_test.cjs no_console && node console_test.cjs logs_on"
+    "test": "node console_test.cjs default && node console_test.cjs no_console"
   },
   "dependencies": {
     "@sentry/nextjs": "^11.27.0",

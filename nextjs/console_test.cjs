@@ -1,9 +1,8 @@
 // Shows what console breadcrumbs carry, with and without the Console integration.
 //
-// usage: node console_test.cjs default|no_console|logs_on
+// usage: node console_test.cjs default|no_console
 //   default     SDK defaults
 //   no_console  Console integration removed (recommended)
-//   logs_on     enableLogs: true, but no consoleLoggingIntegration
 //
 // With no SENTRY_DSN set, events are captured in memory and nothing is sent.
 const Sentry = require("@sentry/nextjs");
@@ -28,14 +27,14 @@ if (mode === "no_console") {
   // The recommended change: drop console breadcrumbs.
   options.integrations = (defaults) => defaults.filter((i) => i.name !== "Console");
 }
-if (mode === "logs_on") options.enableLogs = true;
 Sentry.init(options);
 
 // Fake conversation object, built at runtime so it never appears in
 // stack-frame source context.
-const conversation = JSON.parse(
-  process.env.FAKE_CONVO || '{"transcript":"PII-TX-CONSOLE hi","caller":"PII-NAME-JS"}'
-);
+const tag = (k) => ["PII", k].join("-"); // assembled so the marker never appears in source context
+const conversation = process.env.FAKE_CONVO
+  ? JSON.parse(process.env.FAKE_CONVO)
+  : { transcript: `${tag("TX-CONSOLE")} hi`, caller: tag("NAME-JS") };
 console.log("conversation loaded", conversation);
 
 Sentry.setTag("variant", mode);

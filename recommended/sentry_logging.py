@@ -41,6 +41,10 @@ def _allow(fields):
 def _before_send(event, hint):
     if "extra" in event:
         event["extra"] = _allow(event["extra"])
+        # Additional Data isn't searchable in Issues; tags are. Copy the safe fields over.
+        tags = event.setdefault("tags", {})
+        for key in SAFE_FIELDS & event["extra"].keys():
+            tags.setdefault(key, str(event["extra"][key])[:200])
     record = hint.get("log_record")
     if record is not None and record.args:  # library log with %-args: keep the template, drop the values
         event["logentry"] = {"message": str(record.msg), "formatted": str(record.msg), "params": []}
@@ -66,7 +70,8 @@ def _before_breadcrumb(crumb, hint):
     return crumb
 
 
-def setup(transport=None, dsn=None, variant="recommended"):
+def setup(transport=None, dsn=None, variant="recommended", otlp=False):
+    """otlp=True adds OTLPIntegration (call setup() after your TracerProvider is set)."""
     formatter = structlog.stdlib.ProcessorFormatter(
         foreign_pre_chain=[
             structlog.stdlib.ExtraAdder(),
@@ -82,7 +87,8 @@ def setup(transport=None, dsn=None, variant="recommended"):
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(formatter)
     logging.basicConfig(handlers=[handler], level=logging.INFO, force=True)
-    logging.getLogger("httpx").setLevel(logging.WARNING)  # logs full URLs at INFO
+    # httpx logs full URLs at INFO. This also hides those lines on the console.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     ignore_logger("uvicorn.access")  # client IP + path?query; spans already cover requests
     ignore_logger_for_events("uvicorn.access")  # ignore_logger only covers Sentry Logs, not breadcrumbs
@@ -98,12 +104,18 @@ def setup(transport=None, dsn=None, variant="recommended"):
         cache_logger_on_first_use=True,
     )
 
+    integrations = [LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)]
+    if otlp:
+        from sentry_sdk.integrations.otlp import OTLPIntegration
+
+        integrations.append(OTLPIntegration())  # spans skip data_collection: see otel/otel_redaction.py
+
     sentry_sdk.init(
         dsn=dsn or os.environ.get("SENTRY_DSN"),
         transport=transport,
         environment=os.environ.get("SENTRY_ENVIRONMENT", "dev"),
         release=f"structlog-test@{variant}",
-        integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
+        integrations=integrations,
         before_send=_before_send,
         before_send_log=_before_send_log,
         before_breadcrumb=_before_breadcrumb,
@@ -118,9 +130,10 @@ def setup(transport=None, dsn=None, variant="recommended"):
             "queues": False,
             "cookies": {"mode": "off"},
             "url_query_params": {"mode": "off"},
-            # allowlist: every other header (Referer, User-Agent, custom ones) becomes [Filtered]
+            # allowlist, matched by substring: "accept" also keeps accept-language, "host" keeps
+            # x-forwarded-host. Headers containing none of these terms (Referer, User-Agent) become [Filtered].
+            # Unknown data_collection keys are ignored without a warning, so check spelling.
             "http_headers": {"request": {"mode": "allowlist", "terms": ["content-type", "content-length", "accept", "host"]}},
         },
-        _experiments={"agent_setup_complete": True},
     )
     sentry_sdk.set_tag("variant", variant)

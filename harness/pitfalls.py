@@ -20,7 +20,6 @@ def _plain_init():
         dsn=FAKE_DSN,
         transport=MemoryTransport,
         integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
-        _experiments={"agent_setup_complete": True},
     )
 
 

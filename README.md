@@ -15,7 +15,7 @@ Tested with sentry-sdk 3.1.0, structlog 26.1.0, Python 3.12, FastAPI, and @sentr
 | With JSON rendered in structlog (current) | With `render_to_log_kwargs` (recommended) |
 |---|---|
 | Sentry gets one string, so every field (names, transcripts) ends up in the log body and the error message | Each field becomes a separate log attribute, error "Additional Data" value and breadcrumb data value, so it can be allowed or dropped by name |
-| `log.error(..., exc_info=True)` and `log.warning(..., exc_info=True)` lose the stack trace, because `format_exc_info` turns it into text inside the JSON | `exc_info` reaches Sentry, so every error has a full stack trace |
+| `log.error(..., exc_info=True)` and `log.warning(..., exc_info=True)` lose the stack trace, because `format_exc_info` turns it into text inside the JSON | `exc_info` reaches Sentry, so every logged error (ERROR and above, with `event_level=ERROR`) creates an issue with a full stack trace. Warnings stay logs and breadcrumbs. |
 | Warnings with an exception store the full traceback text in the log body | The log body is just the event name |
 | Helpers have to parse JSON and rewrite the message, the formatted line and the params | No parsing |
 
@@ -28,7 +28,7 @@ The SDK code behind this (sentry-sdk 3.1.0):
 
 ## The recommended module
 
-[`recommended/sentry_logging.py`](recommended/sentry_logging.py) is about 125 lines including comments. Call `setup()` once at startup, after your OpenTelemetry TracerProvider is set up.
+[`recommended/sentry_logging.py`](recommended/sentry_logging.py) is about 140 lines including comments. Call `setup()` once at startup. If your spans reach Sentry through `OTLPIntegration`, call `setup(otlp=True)` after your OpenTelemetry TracerProvider is set up, so the module adds that integration too (see the OpenTelemetry section).
 
 What it does:
 
@@ -38,10 +38,10 @@ What it does:
    - the business fields `organization_id`, `conversation_id`, `integration`, `operation`, `error_type`
    - the SDK's own attributes (`sentry.*`, `code.*`, `logger.*`, `thread.*`, `process.*`, `server.*`, `os.*`)
 
-   Everything else is dropped. Edit `SAFE_FIELDS` to change what is kept.
+   Everything else is dropped. Edit `SAFE_FIELDS` to change what is kept. `before_send` also copies the business fields to tags, because error "Additional Data" is not searchable in Issues and tags are.
 4. **Reserved field names are renamed** (`name` becomes `name_`, and so on), so a log call with a field like `name=` doesn't crash.
 5. **Noisy library loggers are quieted:**
-   - `httpx` and `httpcore` log every request URL, query string included, at INFO. They are raised to WARNING.
+   - `httpx` and `httpcore` log every request URL, query string included, at INFO. They are raised to WARNING. This also hides those lines on your console.
    - `uvicorn.access` (client IP plus path and query) is excluded from Sentry Logs and from breadcrumbs. These need two separate calls in SDK 3.x: `ignore_logger` only covers Sentry Logs.
 6. **Library log messages keep their template, not their values.** When another library logs with `%`-style arguments (`log.info("fetched caller %s", name)`), Sentry gets `fetched caller %s` in the error message, breadcrumb and log body.
 7. **URL query strings inside exception messages are filtered.** For example, `httpx.HTTPStatusError` puts the full URL in its message.
@@ -49,7 +49,7 @@ What it does:
    - request bodies, stack frame variables, user IP and identity, cookies, URL query strings
    - AI prompts and responses, MCP inputs and outputs, GraphQL documents, DB query data, queue payloads
 
-   Request headers use an allowlist (`content-type`, `content-length`, `accept`, `host`). Every other header, including `Referer` (which holds the calling URL and its query) and custom headers, is stored as `[Filtered]`.
+   Request headers use an allowlist (`content-type`, `content-length`, `accept`, `host`). The SDK matches these terms as substrings of the header name, so `accept` also keeps `accept-language` and `accept-encoding`, and `host` also keeps `x-forwarded-host`. Headers whose names contain none of the terms, including `Referer` (which holds the calling URL and its query), are stored as `[Filtered]`. Unknown `data_collection` keys are ignored without a warning, so a typo fails open: check the spelling.
 
 Change the allowlist and `data_collection` to fit your data. Everything else should not need changes.
 
@@ -85,7 +85,8 @@ Other checks:
 | `log.exception` has a stack trace | yes | yes |
 | `log.error(exc_info=True)` has a stack trace | **no** | yes |
 | Duplicate events for log-then-re-raise | none | none |
-| Errors searchable by `organization_id`, `conversation_id`, `operation`, `error_type` | no | yes |
+| Logs searchable by `organization_id`, `conversation_id`, `operation`, `error_type` | no | yes (log attributes) |
+| Issues searchable by the same fields | no | yes (copied to tags) |
 | Console JSON has every field and the traceback | yes | yes (no frame locals) |
 
 We also sent both variants to a real Sentry project, with default server settings. The stored data matched the table above.
@@ -113,7 +114,7 @@ These need a coding rule or a setting in the app, not more filtering code:
 - **Log messages that are already formatted:** f-strings, `logging.captureWarnings` output, asyncio's "Task exception was never retrieved". Log a fixed event name and put values in fields: `log.info("call_started", caller_name=...)`, not `log.info(f"call started for {name}")`.
 - **Personal data in URL paths** (for example `/callers/<name>`). Query strings are removed, paths are not. If your routes do this, replace `event["request"]["url"]` with `event["transaction"]` (the route template) in `before_send`.
 - **Explicit `sentry_sdk.set_tag()` / `set_context()` / `set_user()` calls** are sent as written.
-- **Log-then-re-raise:** the issue is marked "handled" (the logging capture wins dedupe), even though the request returned 500. Keep this in mind if you alert on unhandled errors.
+- **Log-then-re-raise:** the issue is marked "handled" (the logging capture wins dedupe), even though the request returned 500. Keep this in mind if you alert on unhandled errors. Dedupe matches the same exception object, so `raise NewError() from e` creates a second event. And if `before_send` drops the logged event, the re-raised one is dropped too, because dedupe has already marked it.
 
 ## Traps to avoid
 
@@ -126,7 +127,7 @@ Run `python -m harness.pitfalls <name>` to see each one.
 Two more things to know in SDK 3.x:
 
 - `LoggingIntegration` has to be added explicitly, and `event_level` defaults to `None`. Without `event_level=logging.ERROR`, `log.exception` creates a Sentry log but no issue.
-- `capture_exception` is not needed for logged errors. With `exc_info` reaching stdlib, the logging integration creates the error with a full stack trace. Sentry's built-in dedupe drops the second copy when the same exception is also raised.
+- `capture_exception` is not needed for logged errors. With `exc_info` reaching stdlib, the logging integration creates the error with a full stack trace. Sentry's built-in dedupe drops the second copy when the same exception object is also raised.
 
 ## OpenTelemetry spans: a separate path that needs its own fix
 
@@ -141,7 +142,12 @@ We tested this with FastAPI and httpx OTel instrumentation ([`otel/`](otel/)), c
 | client IP | in `net.peer.ip` / `client.address` | **still there** | `[Filtered]` |
 | request body, headers | not captured | not captured | not captured |
 
-The fix is [`otel/otel_redaction.py`](otel/otel_redaction.py): about 50 lines that hook the FastAPI and httpx instrumentation and remove query values and the client IP before export. Call `instrument(app)` where you instrument today. It also protects any other OTLP backend you export to.
+There are two ways to fix this:
+
+- **In your OpenTelemetry Collector (one place for every app).** If you already run a Collector, point the integration at it with `OTLPIntegration(collector_url=...)` and forward to Sentry from there. One `transform` or `redaction` processor in the Collector then cleans spans from every app and environment, and for every other backend too. See the [OTLP integration docs](https://docs.sentry.io/platforms/python/integrations/otlp/).
+- **In the app:** [`otel/otel_redaction.py`](otel/otel_redaction.py) is about 50 lines that hook the FastAPI and httpx instrumentation and remove query values and the client IP before export. Call `instrument(app)` where you instrument today. It also protects any other OTLP backend you export to.
+
+Filter the client IP before export either way. Sentry most likely derives `user.geo.*` on spans from `client.address` before server-side scrubbing runs, so "Prevent Storing of IP Addresses" may still leave the location on spans.
 
 Two notes:
 
@@ -154,9 +160,9 @@ To run: `cd otel && python3.12 -m venv .venv && .venv/bin/pip install -r require
 
 ## Next.js dashboard: console breadcrumbs
 
-In @sentry/nextjs 11.x, console calls are recorded as breadcrumbs by the `Console` integration, on both the browser and the server. The breadcrumb `message` is just text like `conversation loaded [object Object]`. The logged object itself is stored in `data.arguments`, so a scrubbing rule on `$breadcrumb.message` does not reach it.
+In @sentry/nextjs 11.x, console calls are recorded as breadcrumbs by the `Console` integration, in the browser, Node and edge runtimes. The breadcrumb `message` is just text like `conversation loaded [object Object]`. The logged object itself is stored in `data.arguments`, so a scrubbing rule on `$breadcrumb.message` does not reach it.
 
-Remove the integration in both `sentry.client.config` and `sentry.server.config`:
+Remove the integration in `instrumentation-client.ts`, `sentry.server.config.ts` and `sentry.edge.config.ts`. (11.27 flags `sentry.client.config` as deprecated, and it is not loaded under Turbopack.)
 
 ```js
 Sentry.init({
@@ -165,18 +171,25 @@ Sentry.init({
 });
 ```
 
-Console output only becomes Sentry Logs if you add `consoleLoggingIntegration`. `enableLogs: true` alone does not do it.
+Console output only becomes Sentry Logs if you add `consoleLoggingIntegration()`. There is no `enableLogs` option in v11 (it was removed, see the [v11 migration guide](https://github.com/getsentry/sentry-javascript/blob/11.27.0/MIGRATION.md)).
 
 Test: `cd nextjs && npm install && npm test`.
 
 ## Server-side scrubbing: still worth having
 
-Keep your Advanced Data Scrubbing rules as a second layer:
+Server-side scrubbing is a good second layer, but by default it skips the places where the current JSON line ends up: the error message (`$logentry.formatted`) and the exception value (`$error.value`). Those only get the pattern replacements (emails, card numbers, JWTs and so on). That is why server-side scrubbing alone could not catch the JSON. The SDK allowlist is still needed.
 
-- **Errors:** your regex rules on `$message`, `$error.value` and `$breadcrumb.message`. Add `$breadcrumb.data.url` for `token=` and JWTs. The SDK already filters `token` query keys and drops query strings with the settings above, so this is a backup.
-- **Logs:** rules target individual log attributes. A rule on `message` does not scrub other attributes, so add rules for any attribute that can carry free text.
-- **Spans:** worth adding rules on `url.full`, `url.query` and `http.url` as a backup to the OTel fix. Confirm in your project that they apply to OTLP spans.
-- **Organization setting:** "Prevent Storing of IP Addresses", if you don't want any IP-derived data stored.
+Settings are in Organization Settings > Security & Privacy (or per project):
+
+- **Data Scrubber and Use Default Scrubbers:** keep both on. Log attributes get the full defaults. The log message (body) only gets the pattern replacements: email, card, IBAN, SSN, Bearer tokens and JWTs.
+- **Additional Sensitive Fields:** add your exact PII field names, for example `caller_name`, `caller_address`, `transcript`. This removes any field whose name contains the term and any value that contains it. It does not reach the error message, the exception value or the log message. Avoid short terms like `name`: they would also match keys like `logger.name` and values like "filename".
+- **Prevent Storing of IP Addresses:** on. Sentry still derives the city and country, so for errors also add a rule: Remove, Anything, source `$user.geo.**`. For spans, filter the IP before export (see the OpenTelemetry section).
+- **Advanced Data Scrubbing, Errors:** keep your regex rules. Consider widening the source to `$string`, which covers messages, exception values, breadcrumbs and extra, but not the request URL. Add `$breadcrumb.data.url` and `$http.headers.referer` for `token=` and JWTs. Preview rules on a real event with the event ID box first: a broad phone regex can match numeric IDs.
+- **Built-in data types:** add Credit card numbers, US social security numbers and Auth in URLs on `$string` to extend them to exception values, which the defaults skip.
+- **Logs:** rules target one attribute at a time. To scrub the log message itself, choose "message" in the Logs dataset (`$log.body`). `$string` and `**` cover attributes but not the log message.
+- **Spans:** there is no Spans dataset in the UI. Under "Errors, Transactions, Attachments", add the `token=` and JWT rules with sources `attributes.'url.full'.value`, `attributes.'url.query'.value` and `attributes.'http.url'.value`. Plain `url.full` does not match. Preview on a real span. This is a backup to the OTel fix.
+
+Rules only apply to data received after you save them.
 
 ## How to run
 
