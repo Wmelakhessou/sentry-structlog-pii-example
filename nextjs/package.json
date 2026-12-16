@@ -1,0 +1,15 @@
+{
+  "name": "nextjs-console-breadcrumb-test",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Shows what Sentry console breadcrumbs carry, with and without the Console integration.",
+  "scripts": {
+    "test": "node console_test.cjs default && node console_test.cjs no_console && node console_test.cjs logs_on"
+  },
+  "dependencies": {
+    "@sentry/nextjs": "^11.27.0",
+    "next": "^15.5.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}
